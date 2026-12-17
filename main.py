@@ -17,7 +17,18 @@ small portfolio chosen from measured behaviour:
   the level count is the path length (tens of thousands).
 * Plain level-by-level BFS over a padded bytearray (the newline bytes
   and the padding rows act as walls, so no bounds checks): cost is
-  visited cells.  Best on perfect mazes and serpentines.
+  visited cells.  Best on perfect mazes and serpentines.  When its
+  frontier shrinks to a single cell with a single open neighbour it
+  switches to a corridor walk: while the cell ahead is open and both
+  side cells are closed, it just steps forward counting moves, with
+  no frontier list or level machinery per cell.  On a serpentine
+  (frontier of one for ~160,000 levels) that halves the search time;
+  the walk stops at the first junction, turn with a side opening, or
+  dead end and hands the cell back to level BFS, so no branch is
+  ever skipped.  The two frontier buffers are also reused across
+  levels instead of allocating a fresh list per level, and reaching
+  E is detected once per level (its cell turning visited) rather
+  than by an index comparison on every neighbour.
 * Balanced bidirectional BFS (expand the side with the smaller level,
   so the two levels never differ by more than one and meeting a cell
   marked by the other side proves the answer is da+db+1): best when
@@ -28,7 +39,11 @@ small portfolio chosen from measured behaviour:
 For a large maze a bidirectional probe with a small cell budget runs
 first.  It resolves tiny-region mazes outright; otherwise its frontier
 sizes and levels predict the answer length and each method's cost, and
-the cheapest predicted method finishes the maze.  If the bitset search
+the cheapest predicted method finishes the maze.  The probe also stops
+early once its two levels together pass the Manhattan distance with a
+tiny combined frontier: that is already proof of a pure corridor, so
+spending the rest of the budget there would only delay the plain BFS
+(and its corridor walk) that the dispatch is about to choose.  If the bitset search
 runs far past its predicted level count (a misjudged maze), it converts
 its visited set back to a byte grid and hands its frontier to plain BFS
 instead of starting over.
@@ -51,43 +66,71 @@ def bfs_from(g, frontier, dist, e, stride):
 
     Open unvisited cells have value > 35 ('.'); walls, newlines and
     visited cells are <= 35.  frontier holds the cells at distance
-    `dist` from S; e is the flat index of E.  Returns the distance
-    to E or -1.
+    `dist` from S; e is the flat index of E (still unvisited, so
+    g[e] > 35).  Returns the distance to E or -1.
     """
+    buf = []
     while frontier:
+        if len(frontier) == 1:
+            # Corridor walk: a lone frontier cell with exactly one
+            # open neighbour can be followed step by step while the
+            # way ahead is open and both side cells are closed (a
+            # side opening, E included, ends the walk).  Every cell
+            # stepped on is at the next distance, and no branch is
+            # passed, so the count stays exact.
+            p = frontier[0]
+            q = -1
+            cnt = 0
+            for n in (p - 1, p + 1, p - stride, p + stride):
+                if g[n] > 35:
+                    q = n
+                    cnt += 1
+            if cnt == 0:
+                return -1
+            if cnt == 1:
+                d = q - p
+                perp = stride if d in (1, -1) else 1
+                while True:
+                    dist += 1
+                    p = q
+                    g[p] = 0
+                    if p == e:
+                        return dist
+                    straight = p + d
+                    if (g[straight] > 35 and g[p + perp] <= 35
+                            and g[p - perp] <= 35):
+                        q = straight
+                        continue
+                    break
+                frontier = [p]
+                continue
         dist += 1
-        nq = []
-        append = nq.append
+        append = buf.append
         for p in frontier:
             n = p - 1
             if g[n] > 35:
-                if n == e:
-                    return dist
                 g[n] = 0
                 append(n)
             n = p + 1
             if g[n] > 35:
-                if n == e:
-                    return dist
                 g[n] = 0
                 append(n)
             n = p - stride
             if g[n] > 35:
-                if n == e:
-                    return dist
                 g[n] = 0
                 append(n)
             n = p + stride
             if g[n] > 35:
-                if n == e:
-                    return dist
                 g[n] = 0
                 append(n)
-        frontier = nq
+        if g[e] == 0:
+            return dist
+        frontier, buf = buf, frontier
+        buf.clear()
     return -1
 
 
-def bidir(g, qa, qb, da, db, stride, budget):
+def bidir(g, qa, qb, da, db, stride, budget, abort_level=None):
     """Balanced bidirectional BFS on bytearray grid g.
 
     Cells visited from S are marked 1, from E marked 2, open cells are
@@ -104,15 +147,23 @@ def bidir(g, qa, qb, da, db, stride, budget):
     """
     expanded = 0
     mid_f = 0
+    bufa = []
+    bufb = []
     while qa and qb:
         if budget is not None:
+            if (abort_level is not None and da + db >= abort_level
+                    and len(qa) + len(qb) <= 12):
+                # Pure corridor already proven; let the dispatch send
+                # it to plain BFS instead of burning the whole budget.
+                return None, qa, qb, da, db, expanded, mid_f
             if expanded >= budget:
                 return None, qa, qb, da, db, expanded, mid_f
             if not mid_f and expanded > budget // 2:
                 mid_f = len(qa) + len(qb)
         if da < db or (da == db and len(qa) <= len(qb)):
             expanded += len(qa)
-            nq = []
+            nq = bufa
+            bufa = qa
             append = nq.append
             for p in qa:
                 n = p - 1
@@ -145,9 +196,11 @@ def bidir(g, qa, qb, da, db, stride, budget):
                     return da + db + 1, qa, qb, da, db, expanded, mid_f
             qa = nq
             da += 1
+            bufa.clear()
         else:
             expanded += len(qb)
-            nq = []
+            nq = bufb
+            bufb = qb
             append = nq.append
             for p in qb:
                 n = p - 1
@@ -180,6 +233,7 @@ def bidir(g, qa, qb, da, db, stride, budget):
                     return da + db + 1, qa, qb, da, db, expanded, mid_f
             qb = nq
             db += 1
+            bufb.clear()
     return -1, qa, qb, da, db, expanded, mid_f
 
 
@@ -270,7 +324,7 @@ def solve_maze(chunk):
     g[ee] = 2
     budget = min(3000, max(600, L // 80))
     ans, qa, qb, da, db, expanded, mid_f = bidir(
-        g, [ss], [ee], 0, 0, stride, budget)
+        g, [ss], [ee], 0, 0, stride, budget, dman)
     if ans is not None:
         return ans
 
@@ -334,10 +388,11 @@ def main():
     name = inputs[0]
     with open(os.path.join(in_dir, name), "rb") as fh:
         data = fh.read()
+    if b"\r" in data:  # tolerate CRLF files; the brief promises LF
+        data = data.replace(b"\r\n", b"\n")
     answers = []
     for chunk in data.split(b"\n\n"):
-        if chunk.endswith(b"\n"):
-            chunk = chunk[:-1]
+        chunk = chunk.strip(b"\n")  # extra blank lines around a maze
         if chunk:
             answers.append(str(solve_maze(chunk)))
     out_name = name[:-3] + ".out" if name.endswith(".in") else name + ".out"
